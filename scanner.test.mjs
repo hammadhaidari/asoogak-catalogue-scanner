@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { looksLikeMedia, isoDurationSeconds, dashPlan, identityVerdict, airedSeasons, VERIFY_VERSION, targetAgeFor, buildRecheckQueue, HOT_AGE_MS, PROACTIVE_MIN_AGE_MS, fetchWithFallback, DEFINITIVE_HTTP_STATUSES } from './scan-shard.mjs';
-import { mergeCatalogueSources, proofAgeStats } from './merge-catalogue.mjs';
+import { looksLikeMedia, isoDurationSeconds, dashPlan, identityVerdict, airedSeasons, VERIFY_VERSION, targetAgeFor, buildRecheckQueue, HOT_AGE_MS, PROACTIVE_MIN_AGE_MS, fetchWithFallback, DEFINITIVE_HTTP_STATUSES, buildMediaProbeHeaders } from './scan-shard.mjs';
+import { mergeCatalogueSources, proofAgeStats, detectCollapseAnomaly, stripNegativeShardVerdicts } from './merge-catalogue.mjs';
 
 const box = type => { const b = Buffer.alloc(4096); b.write(type, 4, 'latin1'); return b; };
 
@@ -203,4 +203,47 @@ test('fetchWithFallback returns definitive HTTP failures (400/401/403/404/410/41
     }
     const direct429 = await fetchWithFallback('https://vidlink.pro/api/b/movie/x', {}, 5000, async () => ({ ok: false, status: 429 }), []);
     assert.equal(direct429.status, 429);
+
+    // Proxy fallback encodes Cookie/Authorization headers in &h= so the worker forwards them upstream
+    let proxiedUrlSeen = '';
+    await fetchWithFallback('https://sbcdn7.hakunaymatata.com/dash/1/index.mpd', { Cookie: 'Edge-Cache-Cookie=urlprefix=abc:sign=def:t=1' }, 5000, async url => {
+        if (String(url).startsWith('https://proxy.example/')) { proxiedUrlSeen = String(url); return { ok: true, status: 200 }; }
+        return { ok: false, status: 503, body: { cancel: async () => {} } };
+    }, ['https://proxy.example/?url=']);
+    assert.match(proxiedUrlSeen, /&h=/);
+});
+
+test('buildMediaProbeHeaders preserves Edge-Cache-Cookie and custom headers for sbcdn while keeping ONEROOM_UA for headerless hakuna hosts', () => {
+    const edgeCookie = 'Edge-Cache-Cookie=urlprefix=abc:sign=def:t=123';
+    const sbHdrs = buildMediaProbeHeaders(new URL('https://sbcdn7.hakunaymatata.com/hls/1/local.m3u8'), {
+        Cookie: edgeCookie,
+        Referer: 'https://sbcdn7.hakunaymatata.com/',
+        Origin: 'https://sbcdn7.hakunaymatata.com'
+    });
+    assert.equal(sbHdrs.Cookie, edgeCookie);
+    assert.equal(sbHdrs.Referer, 'https://sbcdn7.hakunaymatata.com/');
+    assert.equal(sbHdrs.Origin, 'https://sbcdn7.hakunaymatata.com');
+
+    const bcdnHdrs = buildMediaProbeHeaders(new URL('https://bcdn4.hakunaymatata.com/resource/a.mp4'), {});
+    assert.match(bcdnHdrs['User-Agent'], /com\.community\.oneroom/);
+    assert.equal(bcdnHdrs.Cookie, undefined);
+});
+
+test('collapse circuit breaker detects 403/mass-eviction waves and protects the existing catalogue', () => {
+    assert.equal(detectCollapseAnomaly({ existingCount: 6000, nextCount: 5900, runStats: { evicted: 50, failed: 300, reasons: { 'no-stream': 300 } } }), null);
+    assert.match(detectCollapseAnomaly({ existingCount: 6000, nextCount: 4800, runStats: { evicted: 1200, failed: 1500, reasons: { 'manifest-403': 900 } } }), /evict 1200/);
+    assert.match(detectCollapseAnomaly({ existingCount: 5000, nextCount: 4500, runStats: { evicted: 90, failed: 200, reasons: { 'manifest-403': 120 } } }), /401\/403 spike/);
+
+    const stripped = stripNegativeShardVerdicts([{ records: { 'movie:1': { ok: false, at: 100, v: 3 }, 'movie:2': { ok: true, at: 100, v: 3 } }, items: [{ id: 2, media_type: 'movie' }] }]);
+    assert.deepEqual(Object.keys(stripped[0].records), ['movie:2']);
+
+    // Newer v3 verdict supersedes stale v2 false-negative
+    const now = Date.now();
+    const merged = mergeCatalogueSources([
+        { records: { 'movie:550': { ok: false, at: now - 1000, v: 2 } }, items: [] },
+        { records: { 'movie:550': { ok: true, at: now - 5000, v: 3 } }, items: [{ id: 550, media_type: 'movie', title: 'Fight Club', verified_v: 3, availability_at: now - 5000 }] }
+    ], now);
+    assert.equal(merged.items.length, 1);
+    assert.equal(merged.records['movie:550'].ok, true);
+    assert.equal(merged.records['movie:550'].v, 3);
 });

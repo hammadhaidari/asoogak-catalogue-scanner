@@ -62,29 +62,36 @@ export function mergeCatalogueSources(sources, now = Date.now()) {
     const mergedRecords = {};
     const mergedItemsMap = new Map();
     const isDeep = value => Number(value && (value.v || value.verified_v)) >= DEEP_VERSION;
+    const versionOf = value => Number(value && (value.v || value.verified_v)) || 0;
     const retained = rec => { const age = now - rec.at; return age >= 0 && age < (rec.ok ? POSITIVE_RETAIN_MS : NEGATIVE_RETAIN_MS); };
 
     for (const src of sources) {
         if (!src) continue;
         for (const [key, rec] of Object.entries(src.records || {})) {
             if (!rec || typeof rec.ok !== 'boolean' || !Number.isFinite(rec.at)) continue;
-            const next = { ok: rec.ok, at: rec.at, ...(isDeep(rec) ? { v: DEEP_VERSION } : {}) };
+            const recV = versionOf(rec);
+            const next = { ok: rec.ok, at: rec.at, ...(recV >= DEEP_VERSION ? { v: recV } : {}) };
             const prev = mergedRecords[key];
-            // A retained deep (segment + identity + season) verdict outranks any shallow manifest-only verdict, even a
-            // newer one; otherwise the older/other checkers would keep re-listing titles the deep scan proved dead.
+            const prevV = versionOf(prev);
+            // A retained newer-version deep verdict outranks older/shallow verdicts, so a fixed checker (e.g. v3)
+            // immediately supersedes stale false negatives from an older checker (v2) and shallow manifest checks.
             const nextWins = !prev ||
                 (isDeep(next) && !isDeep(prev) && retained(next)) ||
-                (isDeep(next) === isDeep(prev) && next.at >= prev.at) ||
-                (!isDeep(next) && isDeep(prev) && !retained(prev) && next.at >= prev.at);
+                (isDeep(next) && isDeep(prev) && recV > prevV && retained(next)) ||
+                (recV === prevV && next.at >= prev.at) ||
+                (recV < prevV && !retained(prev) && next.at >= prev.at);
             if (nextWins) mergedRecords[key] = next;
         }
         for (const item of (src.items || [])) {
             if (!item || !item.id || !['movie', 'tv'].includes(item.media_type)) continue;
             const key = item.media_type + ':' + item.id;
             const prev = mergedItemsMap.get(key);
+            const nextV = versionOf(item);
+            const prevV = versionOf(prev);
             const nextWins = !prev ||
                 (isDeep(item) && !isDeep(prev)) ||
-                (isDeep(item) === isDeep(prev) && (item.availability_at || 0) >= (prev.availability_at || 0));
+                (nextV > prevV) ||
+                (nextV === prevV && (item.availability_at || 0) >= (prev.availability_at || 0));
             if (nextWins) mergedItemsMap.set(key, { ...item });
         }
     }
@@ -166,6 +173,37 @@ export function proofAgeStats(items, now = Date.now(), hotPopularity = Number(pr
     };
 }
 
+export function detectCollapseAnomaly({ existingCount = 0, nextCount = 0, runStats = {} }) {
+    if (existingCount < 500) return null;
+    const evicted = Number(runStats.evicted) || 0;
+    const failed = Number(runStats.failed) || 0;
+    const reasons = runStats.reasons || {};
+    const authFailures = (Number(reasons['file-403']) || 0) + (Number(reasons['manifest-403']) || 0) +
+        (Number(reasons['segment-403']) || 0) + (Number(reasons['file-401']) || 0) +
+        (Number(reasons['manifest-401']) || 0) + (Number(reasons['segment-401']) || 0);
+    if (evicted > Math.max(150, existingCount * 0.12)) {
+        return `Run would evict ${evicted} listed titles (>12% of ${existingCount}); discarding this run's negative verdicts to protect the catalogue.`;
+    }
+    if (nextCount < existingCount * 0.85) {
+        return `Catalogue would shrink from ${existingCount} to ${nextCount} (>15% drop in one run); discarding this run's negative verdicts.`;
+    }
+    if (authFailures >= 100 && evicted >= 60 && failed > 0 && (authFailures / failed) >= 0.45 && nextCount < existingCount * 0.92) {
+        return `CDN 401/403 spike (${authFailures} auth failures, ${evicted} evictions); discarding this run's negative verdicts to prevent catalogue collapse.`;
+    }
+    return null;
+}
+
+export function stripNegativeShardVerdicts(shardPayloads) {
+    return (Array.isArray(shardPayloads) ? shardPayloads : []).map(payload => {
+        if (!payload || typeof payload !== 'object') return payload;
+        const positiveRecords = {};
+        for (const [k, rec] of Object.entries(payload.records || {})) {
+            if (rec && rec.ok === true) positiveRecords[k] = rec;
+        }
+        return { ...payload, records: positiveRecords };
+    });
+}
+
 async function main() {
     const now = Date.now();
     const existingGitHub = await fetchJsonSafe(EXISTING_CATALOGUE_URL);
@@ -195,7 +233,24 @@ async function main() {
 
     let plan = null;
     try { plan = JSON.parse(process.env.PLAN_JSON || 'null'); } catch (e) {}
-    const merged = mergeCatalogueSources([cloudflareData, existingGitHub, ...shardPayloads], now);
+    const existingCount = Array.isArray(existingGitHub && existingGitHub.items) ? existingGitHub.items.length : 0;
+    let merged = mergeCatalogueSources([cloudflareData, existingGitHub, ...shardPayloads], now);
+    const anomaly = detectCollapseAnomaly({ existingCount, nextCount: merged.totalPlayable, runStats });
+    if (anomaly) {
+        console.error('ANOMALY: ' + anomaly);
+        const safeMerged = mergeCatalogueSources([cloudflareData, existingGitHub, ...stripNegativeShardVerdicts(shardPayloads)], now);
+        // If even retaining positive verdicts would still lose >15% due to age expiry during a prolonged outage,
+        // keep the previous snapshot's items alive until the upstream CDN/auth recovers.
+        if (existingGitHub && safeMerged.totalPlayable < existingCount * 0.85) {
+            const refreshedExisting = {
+                ...existingGitHub,
+                records: Object.fromEntries(Object.entries(existingGitHub.records || {}).map(([k, r]) => [k, r && r.ok ? { ...r, at: Math.max(r.at, now - (POSITIVE_RETAIN_MS - 12 * 3600000)) } : r]))
+            };
+            merged = mergeCatalogueSources([cloudflareData, refreshedExisting, ...stripNegativeShardVerdicts(shardPayloads)], now);
+        } else {
+            merged = safeMerged;
+        }
+    }
     stampAddedAt(merged.items, existingGitHub && existingGitHub.items);
     const proofAge = proofAgeStats(merged.items, now);
 
@@ -210,6 +265,7 @@ async function main() {
         deepVerified: merged.deepVerified,
         episodeVerdicts: merged.episodeVerdicts,
         proofAge,
+        anomaly,
         // Catch-up health: overdueLeft > 0 for several runs in a row means re-verification is falling behind.
         lastRun: runStats,
         // Rolling history + learned per-title costs feed plan.mjs (auto-scaling) and the watchdog issue.

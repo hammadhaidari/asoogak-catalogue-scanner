@@ -28,6 +28,7 @@ export function assess(state) {
     }
     if (plan.health === 'over-capacity') problems.push(`Demand ${plan.demandHours} worker-hours/day exceeds capacity ${plan.capacityHours} even at ${plan.shards} shards with a 60h tail.`);
     if (shrink > 0.15) problems.push(`Catalogue shrank ${(shrink * 100).toFixed(0)}% in one run (${lastTwo[0].total} → ${lastTwo[1].total}); likely a provider/scanner outage.`);
+    if (state.anomaly) problems.push(`Safety circuit breaker tripped: ${state.anomaly}`);
     return { problems, behindRuns, plan };
 }
 

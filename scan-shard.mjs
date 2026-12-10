@@ -50,8 +50,43 @@ export function buildRecheckQueue(items, records, now, shard, shardTotal, option
 const NEGATIVE_RECHECK_MS = 72 * 3600000;
 const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY || 3));
 const CHECK_PACE_MS = Math.max(250, Number(process.env.CHECK_PACE_MS || 600));
-// v2 = deep check: resolver + manifest + real init/media segment bytes + runtime/title identity + every aired season.
-export const VERIFY_VERSION = 2;
+// v3 = deep check + universal stream header forwarding (Cookie/Edge-Cache-Cookie, Referer, Origin, Authorization, X-*).
+export const VERIFY_VERSION = 3;
+const ONEROOM_UA = 'com.community.oneroom/50020115 (Linux; U; Android 15; en_US; OPPO CPH2579; Build/AP3A.240905.015.A2; Cronet/140.0.7339.51)';
+const TV_UA = 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 9.0) AppleWebKit/537.36 (KHTML, like Gecko) 120.0.6099.5/9.0 TV Safari/537.36';
+const ALLOWED_STREAM_HEADERS = new Set(['cookie', 'referer', 'origin', 'user-agent', 'authorization', 'accept', 'accept-language']);
+const FEED_SEED_URL = (process.env.FEED_SEED_URL || 'https://raw.githubusercontent.com/hammadhaidari/asoogak-verified-feed/refs/heads/feed-data/catalogue.json').trim();
+
+export function sanitizeStreamHeaders(rawHeaders) {
+    const out = {};
+    if (!rawHeaders || typeof rawHeaders !== 'object' || Array.isArray(rawHeaders)) return out;
+    for (const [k, v] of Object.entries(rawHeaders)) {
+        if (typeof k !== 'string' || typeof v !== 'string') continue;
+        const name = k.trim();
+        const lower = name.toLowerCase();
+        if (!(ALLOWED_STREAM_HEADERS.has(lower) || /^x-[a-z0-9-]+$/i.test(name))) continue;
+        const val = v.trim();
+        if (!val || val.length > 2048 || /[\r\n]/.test(val)) continue;
+        out[name] = val;
+    }
+    return out;
+}
+
+export function buildMediaProbeHeaders(urlObj, sourceHeaders, defaultHeaders) {
+    const clean = sanitizeStreamHeaders(sourceHeaders);
+    const hasCustom = Object.keys(clean).length > 0;
+    const isHakunaDirect = urlObj.hostname.endsWith('hakunaymatata.com') && urlObj.hostname !== 'sacdn.hakunaymatata.com';
+    const base = isHakunaDirect
+        ? { 'User-Agent': hasCustom ? TV_UA : ONEROOM_UA, Accept: '*/*' }
+        : { ...(defaultHeaders || { Referer: 'https://vidlink.pro/', Origin: 'https://vidlink.pro', 'User-Agent': TV_UA }) };
+    for (const [k, v] of Object.entries(clean)) {
+        for (const existingKey of Object.keys(base)) {
+            if (existingKey.toLowerCase() === k.toLowerCase()) delete base[existingKey];
+        }
+        base[k] = v;
+    }
+    return base;
+}
 
 const TMDB_KEY = (process.env.TMDB_KEY || '').trim();
 const RESOLVER_KEY = (process.env.RESOLVER_KEY || '').trim();
@@ -167,7 +202,11 @@ export async function fetchWithFallback(targetUrl, headers, timeoutMs = 10000, f
     }
     if (proxies.length) {
         const proxyBase = proxies[proxyCursor++ % proxies.length];
-        const proxied = proxyBase + encodeURIComponent(targetUrl) + '&base=' + encodeURIComponent('https://vidlink.pro');
+        let proxied = proxyBase + encodeURIComponent(targetUrl) + '&base=' + encodeURIComponent('https://vidlink.pro');
+        const forwardable = sanitizeStreamHeaders(headers);
+        if (forwardable.Cookie || forwardable.cookie || forwardable.Authorization || forwardable.authorization) {
+            proxied += '&h=' + encodeURIComponent(Buffer.from(JSON.stringify(forwardable)).toString('base64url'));
+        }
         return fetchImpl(proxied, { headers, signal: AbortSignal.timeout(timeoutMs), redirect: 'follow' });
     }
     throw new Error('Request failed');
@@ -195,8 +234,9 @@ export async function verifyStreamKey(key, secret, expect = {}) {
         if (!source || !source.url) return { ok: false, reason: 'no-stream' };
         const target = new URL(source.url);
         if (target.protocol !== 'https:') return { ok: false, reason: 'insecure' };
-        if (/^hcdn\d*\.hakunaymatata\.com$/i.test(target.hostname)) target.hostname = 'hcdn5.hakunaymatata.com';
         const cookie = source.headers && (source.headers.Cookie || source.headers.cookie);
+        const hasSignedEdgeCookie = typeof cookie === 'string' && /Edge-Cache-Cookie=/i.test(cookie);
+        if (!hasSignedEdgeCookie && /^hcdn\d*\.hakunaymatata\.com$/i.test(target.hostname)) target.hostname = 'hcdn5.hakunaymatata.com';
         if (cookie) {
             for (const part of cookie.split(';')) {
                 const sep = part.indexOf('=');
@@ -206,13 +246,7 @@ export async function verifyStreamKey(key, secret, expect = {}) {
                 if (mapped) target.searchParams.set(mapped, part.slice(sep + 1).trim());
             }
         }
-        const isHakunaDirect = target.hostname.endsWith('hakunaymatata.com') && target.hostname !== 'sacdn.hakunaymatata.com';
-        const probeHeaders = isHakunaDirect
-            ? {
-                'User-Agent': (source.headers && (source.headers['User-Agent'] || source.headers['user-agent'])) || 'com.community.oneroom/50020115 (Linux; U; Android 15; en_US; OPPO CPH2579; Build/AP3A.240905.015.A2; Cronet/140.0.7339.51)',
-                Accept: '*/*'
-            }
-            : { ...headers };
+        const probeHeaders = buildMediaProbeHeaders(target, source.headers, headers);
         const metaDuration = Number(stream.playbackMetadata && stream.playbackMetadata.duration) || 0;
         // A raw progressive file (mp4/mkv) has no manifest: its first bytes must be real media.
         const hlsHint = source.type === 'hls' || /\.m3u8(?:[?#]|$)/i.test(source.url);
@@ -490,6 +524,11 @@ async function runShard() {
     const knownItemsMap = new Map((existingCatalogue.items || []).map(item => [item.media_type + ':' + item.id, item]));
 
     let cursor = Number(scannerState.shardCursors?.[SHARD_INDEX]) || (SHARD_INDEX + 1);
+    // Recovery mode: if the catalogue shrank below 2,000 titles, rewind deep Tier-4 cursors back to Tier 1 popular pages
+    // so the most-watched movies & series are re-discovered and deep-verified first.
+    if (knownItemsMap.size < 2000 && cursor > 2000) {
+        cursor = SHARD_INDEX + 1;
+    }
     const outputRecords = {};
     const outputItems = {};
     const stats = { shard: SHARD_INDEX, checked: 0, verified: 0, failed: 0, rechecked: 0, proactive: 0, evicted: 0, episodesVerified: 0, seasonsChecked: 0, seasonsDead: 0, rateLimited: 0, recheckBacklog: 0, recheckLeft: 0, overdueLeft: 0,
@@ -506,8 +545,22 @@ async function runShard() {
     // keeping listed titles honest always outranks adding new ones, so growth can never starve re-verification.
     const isOverdue = task => task.lastAt === 0 || now - task.dueAt > 6 * 3600000;
 
-    // 2. Discover new candidates for this shard from TMDB feeds
+    // 2. Discover new candidates for this shard from TMDB feeds (plus recovery seed from verified-feed when rebuilding)
     const discoveryQueue = [];
+    const queuedKeys = new Set();
+    if (knownItemsMap.size < 2500 && FEED_SEED_URL) {
+        const seedFeed = await fetchJsonSafe(FEED_SEED_URL);
+        for (const item of (seedFeed && Array.isArray(seedFeed.items) ? seedFeed.items : [])) {
+            if (!item || !item.id || !['movie', 'tv'].includes(item.media_type)) continue;
+            const key = item.media_type + ':' + item.id;
+            if (hashKey(key) % SHARD_TOTAL !== SHARD_INDEX) continue;
+            if (knownItemsMap.has(key) || queuedKeys.has(key)) continue;
+            const existing = knownRecords[key];
+            if (existing && !existing.ok && (Number(existing.v) || 0) >= VERIFY_VERSION && Date.now() - (existing.at || 0) < NEGATIVE_RECHECK_MS) continue;
+            queuedKeys.add(key);
+            discoveryQueue.push({ key, metadata: item, isRecheck: false });
+        }
+    }
     const priorityFeeds = [
         { type: 'movie', path: '/trending/movie/day?page=' + (SHARD_INDEX + 1) },
         { type: 'tv', path: '/trending/tv/day?page=' + (SHARD_INDEX + 1) },
@@ -530,10 +583,12 @@ async function runShard() {
                 const existing = knownRecords[key];
                 if (existing) {
                     const age = Date.now() - (existing.at || 0);
-                    if (existing.ok && age < RECHECK_AGE_MS) continue;
-                    if (!existing.ok && age < NEGATIVE_RECHECK_MS) continue;
+                    const recV = Number(existing.v) || 0;
+                    if (existing.ok && recV >= VERIFY_VERSION && age < RECHECK_AGE_MS) continue;
+                    if (!existing.ok && recV >= VERIFY_VERSION && age < NEGATIVE_RECHECK_MS) continue;
                 }
-                if (outputRecords[key]) continue;
+                if (outputRecords[key] || queuedKeys.has(key)) continue;
+                queuedKeys.add(key);
                 discoveryQueue.push({ key, metadata: meta, isRecheck: false });
             }
         } catch (e) {}
