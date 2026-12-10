@@ -55,7 +55,6 @@ export const VERIFY_VERSION = 3;
 const ONEROOM_UA = 'com.community.oneroom/50020115 (Linux; U; Android 15; en_US; OPPO CPH2579; Build/AP3A.240905.015.A2; Cronet/140.0.7339.51)';
 const TV_UA = 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 9.0) AppleWebKit/537.36 (KHTML, like Gecko) 120.0.6099.5/9.0 TV Safari/537.36';
 const ALLOWED_STREAM_HEADERS = new Set(['cookie', 'referer', 'origin', 'user-agent', 'authorization', 'accept', 'accept-language']);
-const FEED_SEED_URL = (process.env.FEED_SEED_URL || 'https://raw.githubusercontent.com/hammadhaidari/asoogak-verified-feed/refs/heads/feed-data/catalogue.json').trim();
 
 export function sanitizeStreamHeaders(rawHeaders) {
     const out = {};
@@ -529,9 +528,9 @@ async function runShard() {
     const knownItemsMap = new Map((existingCatalogue.items || []).map(item => [item.media_type + ':' + item.id, item]));
 
     let cursor = Number(scannerState.shardCursors?.[SHARD_INDEX]) || (SHARD_INDEX + 1);
-    // Recovery mode: if the catalogue shrank below 2,000 titles, rewind deep Tier-4 cursors back to Tier 1 popular pages
-    // so the most-watched movies & series are re-discovered and deep-verified first.
-    if (knownItemsMap.size < 2000 && cursor > 2000) {
+    // Recovery mode: if the catalogue shrank below 1,500 titles, sweep from Tier 1 popular TMDB pages
+    // (already-verified v3 keys are skipped instantaneously) so top movies & series rebuild first.
+    if (knownItemsMap.size < 1500 && cursor > 30) {
         cursor = SHARD_INDEX + 1;
     }
     const outputRecords = {};
@@ -550,22 +549,9 @@ async function runShard() {
     // keeping listed titles honest always outranks adding new ones, so growth can never starve re-verification.
     const isOverdue = task => task.lastAt === 0 || now - task.dueAt > 6 * 3600000;
 
-    // 2. Discover new candidates for this shard from TMDB feeds (plus recovery seed from verified-feed when rebuilding)
+    // 2. Discover new candidates for this shard from TMDB feeds
     const discoveryQueue = [];
     const queuedKeys = new Set();
-    if (knownItemsMap.size < 2500 && FEED_SEED_URL) {
-        const seedFeed = await fetchJsonSafe(FEED_SEED_URL);
-        for (const item of (seedFeed && Array.isArray(seedFeed.items) ? seedFeed.items : [])) {
-            if (!item || !item.id || !['movie', 'tv'].includes(item.media_type)) continue;
-            const key = item.media_type + ':' + item.id;
-            if (hashKey(key) % SHARD_TOTAL !== SHARD_INDEX) continue;
-            if (knownItemsMap.has(key) || queuedKeys.has(key)) continue;
-            const existing = knownRecords[key];
-            if (existing && !existing.ok && (Number(existing.v) || 0) >= VERIFY_VERSION && Date.now() - (existing.at || 0) < NEGATIVE_RECHECK_MS) continue;
-            queuedKeys.add(key);
-            discoveryQueue.push({ key, metadata: item, isRecheck: false });
-        }
-    }
     const priorityFeeds = [
         { type: 'movie', path: '/trending/movie/day?page=' + (SHARD_INDEX + 1) },
         { type: 'tv', path: '/trending/tv/day?page=' + (SHARD_INDEX + 1) },
