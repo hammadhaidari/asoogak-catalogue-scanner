@@ -224,9 +224,12 @@ test('buildMediaProbeHeaders preserves Edge-Cache-Cookie and custom headers for 
     assert.equal(sbHdrs.Referer, 'https://sbcdn7.hakunaymatata.com/');
     assert.equal(sbHdrs.Origin, 'https://sbcdn7.hakunaymatata.com');
 
+    const hcdnHdrs = buildMediaProbeHeaders(new URL('https://hcdn5.hakunaymatata.com/resource/a.mp4'), {});
+    assert.match(hcdnHdrs['User-Agent'], /com\.community\.oneroom/);
+    assert.equal(hcdnHdrs.Cookie, undefined);
+
     const bcdnHdrs = buildMediaProbeHeaders(new URL('https://bcdn4.hakunaymatata.com/resource/a.mp4'), {});
-    assert.match(bcdnHdrs['User-Agent'], /com\.community\.oneroom/);
-    assert.equal(bcdnHdrs.Cookie, undefined);
+    assert.match(bcdnHdrs['User-Agent'], /SMART-TV; LINUX; Tizen/, 'bcdn* must be probed with TV UA so 428 TV-blocked streams are not falsely listed');
 });
 
 test('collapse circuit breaker detects 403/mass-eviction waves and protects the existing catalogue', () => {

@@ -37,7 +37,7 @@ export function buildRecheckQueue(items, records, now, shard, shardTotal, option
     const queue = [];
     for (const [key, item] of items) {
         if (hashKey(key) % shardTotal !== shard) continue;
-        const deep = item.verified_v >= VERIFY_VERSION;
+        const deep = item.verified_v >= 2;
         const lastAt = deep ? ((records[key] && records[key].at) || item.availability_at || 0) : 0;
         const target = targetAgeFor(item, options.popularMin, options.fast, options.tail);
         const dueAt = lastAt + target;
@@ -75,10 +75,15 @@ export function sanitizeStreamHeaders(rawHeaders) {
 export function buildMediaProbeHeaders(urlObj, sourceHeaders, defaultHeaders) {
     const clean = sanitizeStreamHeaders(sourceHeaders);
     const hasCustom = Object.keys(clean).length > 0;
+    const isBcdn = /^bcdn\d*\.hakunaymatata\.com$/i.test(urlObj.hostname);
     const isHakunaDirect = urlObj.hostname.endsWith('hakunaymatata.com') && urlObj.hostname !== 'sacdn.hakunaymatata.com';
-    const base = isHakunaDirect
-        ? { 'User-Agent': hasCustom ? TV_UA : ONEROOM_UA, Accept: '*/*' }
-        : { ...(defaultHeaders || { Referer: 'https://vidlink.pro/', Origin: 'https://vidlink.pro', 'User-Agent': TV_UA }) };
+    // bcdn*.hakunaymatata.com rejects both Cloudflare proxy IPs (427) and browser/TV UAs (428); probe with TV_UA
+    // so the scanner only certifies streams a real TV can actually play.
+    const base = isBcdn
+        ? { 'User-Agent': TV_UA, Accept: '*/*' }
+        : isHakunaDirect
+            ? { 'User-Agent': hasCustom ? TV_UA : ONEROOM_UA, Accept: '*/*' }
+            : { ...(defaultHeaders || { Referer: 'https://vidlink.pro/', Origin: 'https://vidlink.pro', 'User-Agent': TV_UA }) };
     for (const [k, v] of Object.entries(clean)) {
         for (const existingKey of Object.keys(base)) {
             if (existingKey.toLowerCase() === k.toLowerCase()) delete base[existingKey];
@@ -190,7 +195,7 @@ function hashKey(key) {
     return Math.abs(h >>> 0);
 }
 
-export const DEFINITIVE_HTTP_STATUSES = [400, 401, 403, 404, 410, 416, 422, 428];
+export const DEFINITIVE_HTTP_STATUSES = [400, 401, 403, 404, 410, 416, 422, 427, 428];
 
 export async function fetchWithFallback(targetUrl, headers, timeoutMs = 10000, fetchImpl = fetch, proxies = PROXY_URLS) {
     try {
@@ -223,7 +228,7 @@ export async function verifyStreamKey(key, secret, expect = {}) {
     try {
         response = await fetchWithFallback(resolverUrl(key, secret), headers, 11000);
         if (response.status === 429) return { rateLimited: true };
-        if ([400, 403, 404, 410, 422, 428].includes(response.status)) return { ok: false, reason: 'resolver-' + response.status };
+        if ([400, 403, 404, 410, 422, 427, 428].includes(response.status)) return { ok: false, reason: 'resolver-' + response.status };
         if (!response.ok) return {};
         const data = await response.json();
         const stream = data && data.stream;
@@ -259,7 +264,7 @@ export async function verifyStreamKey(key, secret, expect = {}) {
         }
         const manifest = await fetchText(target.href, probeHeaders, 9000, 2 * 1024 * 1024);
         if (manifest.rateLimited) return { rateLimited: true };
-        if (manifest.status && [400, 403, 404, 410, 422, 428].includes(manifest.status)) return { ok: false, reason: 'manifest-' + manifest.status };
+        if (manifest.status && [400, 403, 404, 410, 422, 427, 428].includes(manifest.status)) return { ok: false, reason: 'manifest-' + manifest.status };
         if (manifest.unknown) return {};
         const plan = /<(?:\w+:)?MPD\b/i.test(manifest.text) ? dashPlan(manifest.text, target.href)
             : /^#EXTM3U/.test(manifest.text.trim()) ? await hlsPlan(manifest.text, target.href, probeHeaders) : null;
@@ -327,7 +332,7 @@ async function probeMediaBytes(url, headers, encrypted) {
     try {
         res = await fetchWithFallback(url, { ...headers, Range: 'bytes=0-4095' }, 9000);
         if (res.status === 429) return { rateLimited: true };
-        if ([400, 401, 403, 404, 410, 416, 422, 428].includes(res.status)) return { ok: false, reason: String(res.status) };
+        if ([400, 401, 403, 404, 410, 416, 422, 427, 428].includes(res.status)) return { ok: false, reason: String(res.status) };
         if (!res.ok && res.status !== 206) return { unknown: true };
         if (/html|json|text\//i.test(res.headers.get('Content-Type') || '')) return { ok: false, reason: 'not-media' };
         reader = res.body?.getReader();
@@ -710,10 +715,11 @@ async function runShard() {
                 await sleep(Math.min(5000, cooldownUntil - Date.now()));
                 continue;
             }
-            // Overdue re-checks: all workers. On schedule: workers 0-1 re-check, worker 2 leads discovery.
+            // Overdue re-checks: all workers (unless rebuilding a shrunk catalogue, where workers 1+ prioritize fast discovery).
             let task = null;
+            const rebuilding = knownItemsMap.size < 2000;
             const overdue = recheckQueue.length && isOverdue(recheckQueue[0]);
-            if (recheckQueue.length && (overdue || workerId < 2 || discoveryQueue.length === 0)) {
+            if (recheckQueue.length && ((!rebuilding && (overdue || workerId < 2)) || (rebuilding && workerId === 0) || discoveryQueue.length === 0)) {
                 task = recheckQueue.shift();
             } else {
                 if (discoveryQueue.length < 15) await pullMoreCandidates();
