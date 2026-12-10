@@ -50,9 +50,8 @@ export function buildRecheckQueue(items, records, now, shard, shardTotal, option
 const NEGATIVE_RECHECK_MS = 72 * 3600000;
 const WORKER_CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY || 3));
 const CHECK_PACE_MS = Math.max(250, Number(process.env.CHECK_PACE_MS || 600));
-// v3 = deep check + universal stream header forwarding (Cookie/Edge-Cache-Cookie, Referer, Origin, Authorization, X-*).
-export const VERIFY_VERSION = 3;
-const ONEROOM_UA = 'com.community.oneroom/50020115 (Linux; U; Android 15; en_US; OPPO CPH2579; Build/AP3A.240905.015.A2; Cronet/140.0.7339.51)';
+// v4 = deep check + universal stream header forwarding + strict TV-UA parity (zero Android UA spoofing).
+export const VERIFY_VERSION = 4;
 const TV_UA = 'Mozilla/5.0 (SMART-TV; LINUX; Tizen 9.0) AppleWebKit/537.36 (KHTML, like Gecko) 120.0.6099.5/9.0 TV Safari/537.36';
 const ALLOWED_STREAM_HEADERS = new Set(['cookie', 'referer', 'origin', 'user-agent', 'authorization', 'accept', 'accept-language']);
 
@@ -73,16 +72,11 @@ export function sanitizeStreamHeaders(rawHeaders) {
 
 export function buildMediaProbeHeaders(urlObj, sourceHeaders, defaultHeaders) {
     const clean = sanitizeStreamHeaders(sourceHeaders);
-    const hasCustom = Object.keys(clean).length > 0;
-    const isBcdn = /^bcdn\d*\.hakunaymatata\.com$/i.test(urlObj.hostname);
     const isHakunaDirect = urlObj.hostname.endsWith('hakunaymatata.com') && urlObj.hostname !== 'sacdn.hakunaymatata.com';
-    // bcdn*.hakunaymatata.com rejects both Cloudflare proxy IPs (427) and browser/TV UAs (428); probe with TV_UA
-    // so the scanner only certifies streams a real TV can actually play.
-    const base = isBcdn
+    // Always probe with TV_UA (never spoof Android ONEROOM_UA) so streams that reject TV/browser UAs (428) are never listed.
+    const base = isHakunaDirect
         ? { 'User-Agent': TV_UA, Accept: '*/*' }
-        : isHakunaDirect
-            ? { 'User-Agent': hasCustom ? TV_UA : ONEROOM_UA, Accept: '*/*' }
-            : { ...(defaultHeaders || { Referer: 'https://vidlink.pro/', Origin: 'https://vidlink.pro', 'User-Agent': TV_UA }) };
+        : { ...(defaultHeaders || { Referer: 'https://vidlink.pro/', Origin: 'https://vidlink.pro', 'User-Agent': TV_UA }) };
     for (const [k, v] of Object.entries(clean)) {
         for (const existingKey of Object.keys(base)) {
             if (existingKey.toLowerCase() === k.toLowerCase()) delete base[existingKey];

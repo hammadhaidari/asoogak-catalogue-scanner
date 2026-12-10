@@ -6,6 +6,9 @@ import path from 'node:path';
 const POSITIVE_RETAIN_MS = 3 * 24 * 3600000;
 const NEGATIVE_RETAIN_MS = 72 * 3600000;
 const DEEP_VERSION = 2;
+// Hygiene floor: any positive verdict minted before 2026-12-10T06:01:40Z was verified with Android ONEROOM_UA
+// (which falsely certified bcdn/bcdn4 titles that return 427/428 on Samsung TV). Evict them immediately.
+export const MIN_CLEAN_POSITIVE_AT = 1796882500000;
 const AVAILABILITY_API = (process.env.AVAILABILITY_API || '').trim();
 const EXISTING_CATALOGUE_URL = (process.env.EXISTING_CATALOGUE_URL || '').trim();
 const STATE_URL = (process.env.STATE_URL || '').trim();
@@ -58,12 +61,17 @@ function findShardFiles(dir) {
     return results;
 }
 
-export function mergeCatalogueSources(sources, now = Date.now()) {
+export function mergeCatalogueSources(sources, now = Date.now(), minCleanPositiveAt = 0) {
     const mergedRecords = {};
     const mergedItemsMap = new Map();
     const isDeep = value => Number(value && (value.v || value.verified_v)) >= DEEP_VERSION;
     const versionOf = value => Number(value && (value.v || value.verified_v)) || 0;
-    const retained = rec => { const age = now - rec.at; return age >= 0 && age < (rec.ok ? POSITIVE_RETAIN_MS : NEGATIVE_RETAIN_MS); };
+    const retained = rec => {
+        const age = now - rec.at;
+        if (age < 0) return false;
+        if (rec.ok && minCleanPositiveAt > 0 && rec.at < minCleanPositiveAt) return false;
+        return age < (rec.ok ? POSITIVE_RETAIN_MS : NEGATIVE_RETAIN_MS);
+    };
 
     for (const src of sources) {
         if (!src) continue;
@@ -233,20 +241,23 @@ async function main() {
 
     let plan = null;
     try { plan = JSON.parse(process.env.PLAN_JSON || 'null'); } catch (e) {}
-    const existingCount = Array.isArray(existingGitHub && existingGitHub.items) ? existingGitHub.items.length : 0;
-    let merged = mergeCatalogueSources([cloudflareData, existingGitHub, ...shardPayloads], now);
+    const existingCleanItems = Array.isArray(existingGitHub && existingGitHub.items)
+        ? existingGitHub.items.filter(i => (Number(i && i.availability_at) || 0) >= MIN_CLEAN_POSITIVE_AT)
+        : [];
+    const existingCount = existingCleanItems.length;
+    let merged = mergeCatalogueSources([cloudflareData, existingGitHub, ...shardPayloads], now, MIN_CLEAN_POSITIVE_AT);
     const anomaly = detectCollapseAnomaly({ existingCount, nextCount: merged.totalPlayable, runStats });
     if (anomaly) {
         console.error('ANOMALY: ' + anomaly);
-        const safeMerged = mergeCatalogueSources([cloudflareData, existingGitHub, ...stripNegativeShardVerdicts(shardPayloads)], now);
+        const safeMerged = mergeCatalogueSources([cloudflareData, existingGitHub, ...stripNegativeShardVerdicts(shardPayloads)], now, MIN_CLEAN_POSITIVE_AT);
         // If even retaining positive verdicts would still lose >15% due to age expiry during a prolonged outage,
-        // keep the previous snapshot's items alive until the upstream CDN/auth recovers.
+        // keep the previous snapshot's clean items alive until the upstream CDN/auth recovers.
         if (existingGitHub && safeMerged.totalPlayable < existingCount * 0.85) {
             const refreshedExisting = {
                 ...existingGitHub,
-                records: Object.fromEntries(Object.entries(existingGitHub.records || {}).map(([k, r]) => [k, r && r.ok ? { ...r, at: Math.max(r.at, now - (POSITIVE_RETAIN_MS - 12 * 3600000)) } : r]))
+                records: Object.fromEntries(Object.entries(existingGitHub.records || {}).map(([k, r]) => [k, r && r.ok && r.at >= MIN_CLEAN_POSITIVE_AT ? { ...r, at: Math.max(r.at, now - (POSITIVE_RETAIN_MS - 12 * 3600000)) } : r]))
             };
-            merged = mergeCatalogueSources([cloudflareData, refreshedExisting, ...stripNegativeShardVerdicts(shardPayloads)], now);
+            merged = mergeCatalogueSources([cloudflareData, refreshedExisting, ...stripNegativeShardVerdicts(shardPayloads)], now, MIN_CLEAN_POSITIVE_AT);
         } else {
             merged = safeMerged;
         }

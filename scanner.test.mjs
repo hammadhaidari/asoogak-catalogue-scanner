@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { looksLikeMedia, isoDurationSeconds, dashPlan, identityVerdict, airedSeasons, VERIFY_VERSION, targetAgeFor, buildRecheckQueue, HOT_AGE_MS, PROACTIVE_MIN_AGE_MS, fetchWithFallback, DEFINITIVE_HTTP_STATUSES, buildMediaProbeHeaders } from './scan-shard.mjs';
-import { mergeCatalogueSources, proofAgeStats, detectCollapseAnomaly, stripNegativeShardVerdicts } from './merge-catalogue.mjs';
+import { mergeCatalogueSources, proofAgeStats, detectCollapseAnomaly, stripNegativeShardVerdicts, MIN_CLEAN_POSITIVE_AT } from './merge-catalogue.mjs';
 
 const box = type => { const b = Buffer.alloc(4096); b.write(type, 4, 'latin1'); return b; };
 
@@ -213,7 +213,7 @@ test('fetchWithFallback returns definitive HTTP failures (400/401/403/404/410/41
     assert.match(proxiedUrlSeen, /&h=/);
 });
 
-test('buildMediaProbeHeaders preserves Edge-Cache-Cookie and custom headers for sbcdn while keeping ONEROOM_UA for headerless hakuna hosts', () => {
+test('buildMediaProbeHeaders preserves Edge-Cache-Cookie and custom headers while always using TV_UA (zero ONEROOM_UA spoofing)', () => {
     const edgeCookie = 'Edge-Cache-Cookie=urlprefix=abc:sign=def:t=123';
     const sbHdrs = buildMediaProbeHeaders(new URL('https://sbcdn7.hakunaymatata.com/hls/1/local.m3u8'), {
         Cookie: edgeCookie,
@@ -225,11 +225,24 @@ test('buildMediaProbeHeaders preserves Edge-Cache-Cookie and custom headers for 
     assert.equal(sbHdrs.Origin, 'https://sbcdn7.hakunaymatata.com');
 
     const hcdnHdrs = buildMediaProbeHeaders(new URL('https://hcdn5.hakunaymatata.com/resource/a.mp4'), {});
-    assert.match(hcdnHdrs['User-Agent'], /com\.community\.oneroom/);
+    assert.match(hcdnHdrs['User-Agent'], /SMART-TV; LINUX; Tizen/);
     assert.equal(hcdnHdrs.Cookie, undefined);
 
     const bcdnHdrs = buildMediaProbeHeaders(new URL('https://bcdn4.hakunaymatata.com/resource/a.mp4'), {});
     assert.match(bcdnHdrs['User-Agent'], /SMART-TV; LINUX; Tizen/, 'bcdn* must be probed with TV UA so 428 TV-blocked streams are not falsely listed');
+
+    // Hygiene floor evicts pre-fix bcdn false positives while retaining clean post-fix items
+    const hygieneMerged = mergeCatalogueSources([{
+        records: {
+            'movie:13957': { ok: true, at: MIN_CLEAN_POSITIVE_AT - 5000, v: 3 },
+            'movie:550': { ok: true, at: MIN_CLEAN_POSITIVE_AT + 5000, v: 3 }
+        },
+        items: [
+            { id: 13957, media_type: 'movie', title: 'Closing the Ring', verified_v: 3, availability_at: MIN_CLEAN_POSITIVE_AT - 5000 },
+            { id: 550, media_type: 'movie', title: 'Fight Club', verified_v: 3, availability_at: MIN_CLEAN_POSITIVE_AT + 5000 }
+        ]
+    }], MIN_CLEAN_POSITIVE_AT + 60000, MIN_CLEAN_POSITIVE_AT);
+    assert.deepEqual(hygieneMerged.items.map(i => i.id), [550]);
 });
 
 test('collapse circuit breaker detects 403/mass-eviction waves and protects the existing catalogue', () => {
